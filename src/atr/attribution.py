@@ -29,7 +29,7 @@ def _norm_origin(value):
     if "@" in authority:
         raise ValueError("invalid source")
     host, colon, port = authority.partition(":")
-    host = host.strip(".").lower()
+    host = host.rstrip(".").lower()
     if not host or any(not label or len(label) > 63 for label in host.split(".")):
         raise ValueError("invalid source")
     if not colon:
@@ -48,14 +48,14 @@ def _check_id(value, what):
     text = str(value).strip()
     if len(text) != SOURCE_ID_LEN or any(ch not in _HEX for ch in text.lower()):
         raise ValueError("invalid " + what)
-    return text
+    return text.lower()
 
 
 def _check_dedup(value):
     text = str(value).strip()
     if not 1 <= len(text) <= 16 or any(ch not in DEDUP_CHARS for ch in text.lower()):
         raise ValueError("invalid dedup")
-    return text
+    return text.lower()
 
 
 def parse_source(raw):
@@ -80,16 +80,19 @@ def parse_source(raw):
         if field not in PARAM_NAMES:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     if "exp" not in seen:
         raise ValueError("invalid source")
     expires = seen["exp"]
     if not (expires.isascii() and expires.isdigit()):
         raise ValueError("invalid source")
-    priority = 0
+    priority = 1
     if "pri" in seen:
         text = seen["pri"]
-        if text.isascii() and text.isdigit():
+        if text.isascii() and text.isdigit() and 0 <= int(text) <= MAX_PRIORITY:
             priority = int(text)
         else:
             warnings.append("priority-invalid")
@@ -173,14 +176,12 @@ def register(state, source, now):
     if not isinstance(now, int) or isinstance(now, bool):
         raise ValueError("invalid time")
     parsed = parse_source(source) if isinstance(source, str) else dict(source)
-    if (
-        parsed["source_id"] in state["sources"]
-        and state["sources"][parsed["source_id"]]["status"] != "active"
-    ):
+    if parsed["source_id"] in state["sources"]:
         return {"state": _copy(state), "codes": ["duplicate-source"], "source": parsed["source_id"]}
     if _is_stale(parsed["expires_at"], now):
         return {"state": _copy(state), "codes": ["source-expired"], "source": parsed["source_id"]}
-    if len(state["sources"]) > MAX_ACTIVE:
+    active = sum(1 for row in state["sources"].values() if row["status"] == "active")
+    if active >= MAX_ACTIVE:
         return {"state": _copy(state), "codes": ["registry-full"], "source": parsed["source_id"]}
     new = _copy(state)
     new["sources"][parsed["source_id"]] = {
@@ -196,8 +197,7 @@ def register(state, source, now):
 
 def _rank(row):
     source, source_id = row
-    priority = source["priority"]
-    return (priority, source["registered_at"])
+    return (-source["priority"], source["registered_at"], source_id)
 
 
 def match(state, trigger, now):
@@ -231,6 +231,10 @@ def attribute(state, trigger, now):
     winner = candidates[0]
     new = _copy(state)
     new["sources"][winner]["status"] = "attributed"
+    used = new["dedup"].setdefault(parsed["origin"], [])
+    if parsed["dedup"] not in used:
+        used.append(parsed["dedup"])
+        used.sort()
     report = {
         "source": winner,
         "trigger": parsed["trigger_id"],
